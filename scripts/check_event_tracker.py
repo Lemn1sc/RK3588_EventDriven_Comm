@@ -170,6 +170,15 @@ def test_urgency_override() -> None:
     check("确认后升到 CRITICAL", e.suggested_urgency == Urgency.CRITICAL,
           f"实际 {e.suggested_urgency.name}")
 
+    t = EventTracker(EventTrackerConfig(min_hits=1))
+    t.update(0, 0.0, [ev(EventKind.PERSON, urgency=Urgency.CRITICAL)])
+    updates = t.update(1, 1 / 30.0, [ev(EventKind.PERSON_ABNORMAL)])
+    e = next(iter(t.events.values()))
+    check("事件类型升级保留更高的紧急度",
+          e.kind == EventKind.PERSON_ABNORMAL and e.suggested_urgency == Urgency.CRITICAL)
+    check("升级消息保留更高的紧急度",
+          len(updates) == 1 and updates[0].event["urgency_id"] == int(Urgency.CRITICAL))
+
 
 def test_ttl() -> None:
     t = EventTracker(EventTrackerConfig(max_gap_frames=100, ttl_frames=5, min_hits=1))

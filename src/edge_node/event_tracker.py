@@ -229,7 +229,7 @@ class Event:
         # 被拆成一个人事件 + 一个跌倒事件”造成重复计数。
         if _KIND_RANK[ev.kind] > _KIND_RANK[self.kind]:
             self.kind = ev.kind
-            self.suggested_urgency = _KIND_URGENCY[ev.kind]
+            self.suggested_urgency = max(self.suggested_urgency, _KIND_URGENCY[ev.kind])
 
         # 来源可以只调“紧急度”而不改类型。只升不降：后续低分证据不会把
         # 一个已经 HIGH 的 TRACK_LOST 降回 MEDIUM。

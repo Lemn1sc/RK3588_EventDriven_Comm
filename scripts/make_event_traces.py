@@ -373,16 +373,33 @@ class TrackLostEmitter:
         return ev
 
 
+def tracker_config(args) -> EventTrackerConfig:
+    return EventTrackerConfig(
+        max_gap_frames=args.max_gap, ttl_frames=args.ttl,
+        min_hits=args.min_hits, match_iou=args.match_iou,
+        match_center_dist=args.match_center_dist)
+
+
+def frame_evidences(row: np.ndarray, args, lost: TrackLostEmitter | None) -> list[Evidence]:
+    """收集同一帧的检测和轨迹丢失证据。"""
+    evidences = []
+    det = make_evidence(row, args)
+    if det is not None:
+        evidences.append(det)
+    if lost is not None:
+        has_person = float(row[FC["has_event"]]) > 0.5
+        track_lost = lost.update(int(row[FC["index"]]), row, has_person)
+        if track_lost is not None:
+            evidences.append(track_lost)
+    return evidences
+
+
 def run_tracker(frames: np.ndarray, args, fps: float,
                 gt_label: np.ndarray, gt_phase: np.ndarray,
                 with_track_lost: bool) -> tuple[np.ndarray, list[dict], list[dict]]:
     """逐帧喂 tracker，返回 (逐帧表, 事件流, 预测事件)。"""
-    cfg = EventTrackerConfig(
-        max_gap_frames=args.max_gap, ttl_frames=args.ttl,
-        min_hits=args.min_hits, match_iou=args.match_iou,
-        match_center_dist=args.match_center_dist, update_every=0)
-    tracker = EventTracker(cfg)
-    lost = TrackLostEmitter(args)
+    tracker = EventTracker(tracker_config(args))
+    lost = TrackLostEmitter(args) if with_track_lost else None
     n = len(frames)
     table = np.full((n, len(TRACE_COLS)), np.nan, dtype=np.float64)
     stream: list[dict] = []
@@ -393,16 +410,7 @@ def run_tracker(frames: np.ndarray, args, fps: float,
         ts = frame_idx / fps
         last_ts = ts
         has = float(frames[i, FC["has_event"]]) > 0.5
-        evidences: list[Evidence] = []
-        det = make_evidence(frames[i], args)
-        if det is not None:
-            evidences.append(det)
-
-        if with_track_lost:
-            tl = lost.update(frame_idx, frames[i], has)
-            if tl is not None:
-                evidences.append(tl)
-
+        evidences = frame_evidences(frames[i], args, lost)
         updates = tracker.update(frame_idx, ts, evidences)
         stream.extend(u.to_dict() for u in updates)
 
@@ -502,9 +510,7 @@ def trace_urfd(args) -> None:
         "source_frame_table": rel(URFD_FRAME_TABLE),
         "frame_index": "0-based（帧表 index）",
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "tracker_config": vars(EventTrackerConfig(
-            max_gap_frames=args.max_gap, ttl_frames=args.ttl, min_hits=args.min_hits,
-            match_iou=args.match_iou, match_center_dist=args.match_center_dist)),
+        "tracker_config": vars(tracker_config(args)),
         "evidence_rule": evidence_rule(args),
         "counts": {"videos": len(keys), "gt_events": len(gt_events),
                    "pred_events": len(pred_events), "stream": len(stream)},
@@ -570,9 +576,7 @@ def trace_mcf(args) -> None:
         "source_frame_table": rel(MCF_FRAME_TABLE),
         "frame_index": "原始帧号（帧表 index；标注区间之间不连续）",
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "tracker_config": vars(EventTrackerConfig(
-            max_gap_frames=args.max_gap, ttl_frames=args.ttl, min_hits=args.min_hits,
-            match_iou=args.match_iou, match_center_dist=args.match_center_dist)),
+        "tracker_config": vars(tracker_config(args)),
         "evidence_rule": evidence_rule(args),
         "counts": {"videos": len(keys), "gt_events": len(gt_events),
                    "pred_events": len(pred_events), "stream": len(stream)},

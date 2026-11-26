@@ -184,8 +184,9 @@ def build_frame_table(mode: str, only: str | None, resume: bool, dump_csv: Path 
     done: dict = {}
     if resume and path.exists():
         npz, _ = load_npz(path, FRAME_SPEC[mode], what=f"[{mode}] 帧表")
-        done = {k for k in npz.files if not k.endswith("_label") and not k.startswith("__")}
-        done = {k: npz[k] for k in done}
+        with npz:
+            done = {k: npz[k] for k in npz.files
+                    if not k.endswith("_label") and not k.startswith("__")}
         print(f"续跑：已有 {len(done)} 段，跳过")
 
     det = YOLO(str(dfv.PT_DIR / "yolov8n.pt"))

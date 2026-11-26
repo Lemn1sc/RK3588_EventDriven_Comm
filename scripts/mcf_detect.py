@@ -211,10 +211,10 @@ def main() -> None:
     done: dict[str, np.ndarray] = {}
     have: set[str] = set()
     if args.resume and FRAME_TABLE.exists():
-        npz = np.load(FRAME_TABLE, allow_pickle=True)
         # 帧表和标签**都要留下**：早先版本只留帧表，续跑后已跑过的段就丢了标签，
         # 最终落盘的 npz 里那些段只剩帧、没有 label —— 静默少一半数据。
-        done = {k: npz[k] for k in npz.files if not k.startswith("__")}
+        with np.load(FRAME_TABLE, allow_pickle=True) as npz:
+            done = {k: npz[k] for k in npz.files if not k.startswith("__")}
         have = {k for k in done if not k.endswith("_label")}
         print(f"续跑：已有 {len(have)} 段，跳过")
 

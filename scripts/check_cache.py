@@ -12,6 +12,7 @@ import io
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -20,7 +21,7 @@ if isinstance(sys.stdout, io.TextIOWrapper):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from common.cache import META_KEY, load_npz, read_meta, save_npz, spec_sha1  # noqa: E402
+from common.cache import load_npz, read_meta, save_npz, spec_sha1  # noqa: E402
 
 SPEC = {"featset": "det.v1", "names": ["has_event", "aspect_norm"], "dim": 2,
         "aspect_clip": [0.3, 4.0]}  # 常数也必须进指纹
@@ -117,6 +118,33 @@ def check_versions_coexist(tmp: Path):
     print("  [7] 新旧版本并存互不覆盖；拿新代码读旧缓存会当场报错 ✓")
 
 
+def check_interrupted_save(tmp: Path):
+    path = tmp / "progress"
+    cache_path = path.with_suffix(".npz")
+    save_npz(path, SPEC, {"v": np.array([1])})
+    prior_files = set(tmp.iterdir())
+    prior_bytes = cache_path.read_bytes()
+
+    def interrupted(file, **_arrays):
+        file.write(b"partial")
+        raise OSError("模拟写入中断")
+
+    with patch("common.cache.np.savez", side_effect=interrupted):
+        try:
+            save_npz(path, SPEC, {"v": np.array([2])})
+        except OSError as exc:
+            assert str(exc) == "模拟写入中断"
+        else:
+            raise AssertionError("保存失败应报告原始错误")
+
+    assert cache_path.read_bytes() == prior_bytes
+    assert set(tmp.iterdir()) == prior_files
+    save_npz(path, SPEC, {"v": np.array([2])})
+    with np.load(cache_path) as npz:
+        assert np.array_equal(npz["v"], [2])
+    print("  [8] 保存中断保留旧缓存，成功重试后替换 ✓")
+
+
 if __name__ == "__main__":
     print("缓存版本机制自检（纯 numpy）\n")
     with tempfile.TemporaryDirectory() as td:
@@ -128,4 +156,5 @@ if __name__ == "__main__":
         check_wrong_spec(tmp)
         check_shape_guard(tmp)
         check_versions_coexist(tmp)
+        check_interrupted_save(tmp)
     print("\n缓存版本机制 OK ✓")

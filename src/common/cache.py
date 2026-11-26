@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -79,22 +80,31 @@ def save_npz(path, spec: dict, arrays: dict, **extra_meta) -> dict:
             f"    save_npz(path, spec, arrays, xxx=arr)          # 错（会被当元数据）"
         )
     path = Path(path)
+    if not path.name.endswith(".npz"):
+        path = Path(f"{path}.npz")
     meta = {"format": CACHE_FORMAT, "spec": spec, "spec_sha1": spec_sha1(spec)}
     meta.update(extra_meta)
     payload = dict(arrays)
     payload[SPEC_KEY] = np.array([meta["spec_sha1"]])
     payload[META_KEY] = np.array([json.dumps(meta, ensure_ascii=False, sort_keys=True)])
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(path, **payload)
+    temp_file = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    temp_path = Path(temp_file.name)
+    try:
+        with temp_file:
+            np.savez(temp_file, **payload)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return meta
 
 
 def read_meta(path) -> dict | None:
     """读版本信息；没有则返回 None（调用方负责决定是否判失败）。"""
-    npz = np.load(path, allow_pickle=True)
-    if META_KEY not in npz.files:
-        return None
-    return json.loads(str(npz[META_KEY][0]))
+    with np.load(path, allow_pickle=True) as npz:
+        if META_KEY not in npz.files:
+            return None
+        return json.loads(str(npz[META_KEY][0]))
 
 
 def check_dims(npz, keys, expect_dim: int, what: str = "缓存", path=None) -> None:

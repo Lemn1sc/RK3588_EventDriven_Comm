@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -54,9 +54,10 @@ def load_labels() -> dict[str, dict[int, int]]:
         p = OFFICIAL / f
         if not p.exists():
             raise SystemExit(f"找不到官方标注：{p}\n  见 docs/08 §12.4")
-        for r in csv.reader(open(p, encoding="utf-8")):
-            if r and r[0]:
-                out[r[0]][int(r[1])] = int(r[2])
+        with p.open(encoding="utf-8", newline="") as file:
+            for r in csv.reader(file):
+                if r and r[0]:
+                    out[r[0]][int(r[1])] = int(r[2])
     return dict(out)
 
 
@@ -71,6 +72,75 @@ def letterbox(frame, size=640):
     return canvas
 
 
+def write_samples(pool: dict[tuple[str, int], list[tuple[str, int]]], n: int,
+                  size: int, rng: np.random.Generator, staging: Path) -> list[Path]:
+    images = []
+    for (split, label), frac in sorted(MIX.items(), key=lambda x: str(x[0])):
+        cands = pool.get((split, label), [])
+        if not cands:
+            print(f"  [!] {split} label={label:<3} 无候选帧，跳过")
+            continue
+        take = min(round(n * frac), len(cands))
+        by_video: dict[str, list[int]] = defaultdict(list)
+        for j in rng.choice(len(cands), take, replace=False):
+            video, index = cands[j]
+            by_video[video].append(index)
+
+        for video, frames in by_video.items():
+            cap = cv2.VideoCapture(video)
+            try:
+                for index in sorted(frames):
+                    if not cap.set(cv2.CAP_PROP_POS_FRAMES, index):
+                        raise SystemExit(f"无法定位视频 {video} 的第 {index} 帧（从 0 开始）")
+                    ok, frame = cap.read()
+                    if not ok or cap.get(cv2.CAP_PROP_POS_FRAMES) != index + 1:
+                        raise SystemExit(f"无法读取视频 {video} 的第 {index} 帧（从 0 开始）")
+                    image = staging / f"{Path(video).stem}_f{index:04d}_L{label}.jpg"
+                    if image.exists():
+                        raise SystemExit(f"校准图文件名重复：{image.name}")
+                    if not cv2.imwrite(str(image), letterbox(frame, size),
+                                       [cv2.IMWRITE_JPEG_QUALITY, 95]):
+                        raise SystemExit(f"无法写入校准图：{image.name}")
+                    images.append(image)
+            finally:
+                cap.release()
+
+        print(f"  {split:<5} label={label:<3} 候选 {len(cands):>5}  取 {take:>4} 张"
+              f"  （配比 {frac:.0%}）")
+    return images
+
+
+def publish_samples(images: list[Path], out: Path) -> None:
+    """发布已写完的样本，失败时恢复原来的 JPEG。"""
+    backup = out / ".calib-previous"
+    try:
+        backup.mkdir()
+    except FileExistsError:
+        raise SystemExit(f"校准集正在替换或有待恢复的旧图：{backup}") from None
+
+    published = []
+    try:
+        for old in list(out.glob("*.jpg")):
+            if old.is_file() or old.is_symlink():
+                old.replace(backup / old.name)
+        for image in images:
+            published.append(image.replace(out / image.name))
+    except BaseException:
+        try:
+            for image in published:
+                image.unlink()
+            for old in list(backup.iterdir()):
+                old.replace(out / old.name)
+            backup.rmdir()
+        except OSError as exc:
+            raise SystemExit(f"恢复校准集失败，剩余备份位于 {backup}：{exc}") from exc
+        raise
+
+    for old in list(backup.iterdir()):
+        old.unlink()
+    backup.rmdir()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -81,6 +151,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
+    if args.n <= 0 or args.size <= 0:
+        ap.error("--n 和 --size 必须大于 0")
     if not args.data.is_dir():
         raise SystemExit(f"数据集不存在：{args.data}")
     labels = load_labels()
@@ -104,43 +176,14 @@ def main() -> None:
 
     rng = np.random.default_rng(args.seed)
     args.out.mkdir(parents=True, exist_ok=True)
-    # 清掉旧文件，避免换参数后新旧混在一起（校准集混入旧图会让结果不可复现）
-    for old in args.out.glob("*.jpg"):
-        old.unlink()
-
     print(f"分层抽样（目标 {args.n} 张）→ {args.out}")
-    total = 0
-    for (split, L), frac in sorted(MIX.items(), key=lambda x: str(x[0])):
-        want = int(round(args.n * frac))
-        cands = pool.get((split, L), [])
-        if not cands:
-            print(f"  [!] {split} label={L:<3} 无候选帧，跳过")
-            continue
-        take = min(want, len(cands))
-        idx = rng.choice(len(cands), take, replace=False)
-        by_video: dict[str, list[int]] = defaultdict(list)
-        for j in idx:
-            v, i = cands[j]
-            by_video[v].append(i)
+    with tempfile.TemporaryDirectory(dir=args.out, prefix=".calib-staging-") as directory:
+        images = write_samples(pool, args.n, args.size, rng, Path(directory))
+        if not images:
+            raise SystemExit("未抽到校准图，请检查样本数量和标注分布")
+        publish_samples(images, args.out)
 
-        got = 0
-        for v, frames in by_video.items():
-            cap = cv2.VideoCapture(v)
-            for i in sorted(frames):
-                cap.set(cv2.CAP_PROP_POS_FRAMES, i)
-                ok, fr = cap.read()
-                if not ok:
-                    continue
-                name = f"{Path(v).stem}_f{i:04d}_L{L}.jpg"
-                cv2.imwrite(str(args.out / name), letterbox(fr, args.size),
-                            [cv2.IMWRITE_JPEG_QUALITY, 95])
-                got += 1
-            cap.release()
-        total += got
-        print(f"  {split:<5} label={L:<3} 候选 {len(cands):>5}  取 {got:>4} 张"
-              f"  （配比 {frac:.0%}）")
-
-    print(f"\n完成：{total} 张 → {args.out}")
+    print(f"\n完成：{len(images)} 张 → {args.out}")
     print("  说明：文件名带 L{label}，便于核对分层是否如预期。")
 
 

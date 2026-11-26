@@ -4,10 +4,9 @@
 链路：YOLOv8n 检测 → 事件向量 → det.v2 的 8 维特征 → 30 帧滑窗 → GRU → 决策
 
 产出两样东西：
-1. **标注视频**（`*_demo.mp4`）—— 右panel 实时显示当前状态、GRU 概率曲线、
-   特征值；画面上画出检测框。看了就知道系统在干什么。
-2. **控制台摘要** —— 决策延迟（从官方标注的「开始跌倒」到「首次报警」隔多少帧）。
-   这是产品真正关心的指标，不是 AUC。
+1. **标注视频**（`*_demo.mp4`）显示检测框、GRU 概率、当前特征，以及事件类型、
+   状态、建议紧急度和最近一次事件变更。
+2. **控制台摘要**包括 GRU 告警延迟、事件数量和最高建议紧急度。
 
 用法：
     # 单段（带官方标注，能算出延迟）
@@ -53,6 +52,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import detect_fall_video as dfv          # noqa: E402  复用 process_frame，与训练同源
 import gru_features as gf                # noqa: E402
 import train_gru_fall as tg              # noqa: E402
+from edge_node.event_tracker import EventTracker, EventUpdate, Urgency  # noqa: E402
+from make_event_traces import (  # noqa: E402
+    TrackLostEmitter, build_args as build_event_args, frame_evidences, tracker_config,
+)
 
 OFFICIAL = ROOT / "data" / "datasets" / "URFD" / "_official"
 OUT_DIR = ROOT / "data" / "recordings" / "demo"
@@ -65,6 +68,14 @@ C_OK = (120, 200, 120)
 C_WARN = (60, 190, 245)
 C_ALERT = (70, 70, 235)
 C_GRID = (70, 70, 76)
+C_EVENT = (44, 42, 48)
+URGENCY_COLORS = {
+    Urgency.BACKGROUND: C_DIM,
+    Urgency.LOW: C_OK,
+    Urgency.MEDIUM: C_WARN,
+    Urgency.HIGH: (78, 153, 255),
+    Urgency.CRITICAL: C_ALERT,
+}
 
 
 def _font(size: int):
@@ -123,6 +134,10 @@ def official_labels(seq: str) -> dict[int, int]:
     return out
 
 
+def event_priority(event: dict) -> tuple[int, int]:
+    return event["urgency_id"], event["hits"]
+
+
 def run(video: Path, model, out_path: Path | None, thr: float,
         labels: dict[int, int] | None, show: bool = True) -> dict:
     cap = cv2.VideoCapture(str(video))
@@ -130,8 +145,8 @@ def run(video: Path, model, out_path: Path | None, thr: float,
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    PANEL = 300 if show else 0
-    canvas_w, canvas_h = W + PANEL, max(H, 470)
+    PANEL = 360 if show else 0
+    canvas_w, canvas_h = W + PANEL, max(H, 480 if show else 470)
     writer = None
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +157,12 @@ def run(video: Path, model, out_path: Path | None, thr: float,
     probs: list[float] = []             # 逐帧 GRU 概率
     first_alert: int | None = None
     rows_meta: list[dict] = []
+    fall_onset = min((frame - 1 for frame, label in (labels or {}).items() if label == 0),
+                     default=None)  # 官方标注从 1 开始，视频帧从 0 开始
+    event_args = build_event_args([])
+    tracker = EventTracker(tracker_config(event_args))
+    lost = TrackLostEmitter(event_args)
+    last_update: EventUpdate | None = None
     t = 0
 
     while True:
@@ -153,6 +174,9 @@ def run(video: Path, model, out_path: Path | None, thr: float,
         _, row = dfv.process_frame(frame.copy(), det_model, pose_model, False)
         row["frame"] = t
         tbl.append(gf.row_to_frame(row))
+        updates = tracker.update(t, t / fps, frame_evidences(tbl[-1], event_args, lost))
+        if updates:
+            last_update = updates[-1]
 
         # ── 特征：累积帧表 → det.v2（与训练同一条代码路径）──
         feats = gf.FEATSETS["det.v2"].build(np.stack(tbl))
@@ -170,8 +194,10 @@ def run(video: Path, model, out_path: Path | None, thr: float,
         rows_meta.append({"frame": t, "prob": p, **{n: float(v) for n, v in zip(gf.FEATSETS["det.v2"].names, feats[-1])}})
 
         if writer is not None:
+            active_events = tracker.active_snapshots()
             writer.write(compose(frame, canvas_w, canvas_h, W, PANEL, t, fps, row,
-                                 feats[-1], p, probs, thr, labels, first_alert))
+                                 feats[-1], p, probs, thr, labels, first_alert, fall_onset,
+                                 active_events, last_update))
         t += 1
 
     cap.release()
@@ -180,11 +206,35 @@ def run(video: Path, model, out_path: Path | None, thr: float,
 
     return {"video": video.name, "frames": t, "fps": fps,
             "first_alert": first_alert, "probs": probs, "rows": rows_meta,
+            "fall_onset": fall_onset, "events": tracker.snapshots(),
             "out": str(out_path) if out_path else None}
 
 
+def draw_event_panel(canvas: Canvas, left: int, right: int,
+                     events: list[dict], last_update: EventUpdate | None) -> None:
+    canvas.rect((left, 226, right, 342), fill=C_EVENT)
+    canvas.text((left + 10, 232), "事件层", 14)
+    canvas.text((right - 10, 233), f"跟踪中 {len(events)}", 12, C_DIM, anchor="ra")
+    event = max(events, key=event_priority, default=None)
+    if event is None:
+        canvas.text((left + 10, 260), "暂无活动事件", 14, C_DIM)
+    else:
+        canvas.text((left + 10, 253), f"#{event['event_id']}  {event['kind']}", 15)
+        canvas.text((right - 10, 255), event["state"], 12, C_DIM, anchor="ra")
+        canvas.text((left + 10, 275), "建议紧急度", 13, C_DIM)
+        urgency = Urgency(event["urgency_id"])
+        canvas.text((right - 10, 273), urgency.name, 16, URGENCY_COLORS[urgency], anchor="ra")
+        reliability = event["reliability"]
+        reliability_text = "—" if reliability is None else f"{reliability:.2f}"
+        canvas.text((left + 10, 298), f"置信度 {event['confidence']:.2f}    "
+                    f"可靠性 {reliability_text}    命中 {event['hits']}", 12)
+    if last_update is not None:
+        canvas.text((left + 10, 319), f"最近变更  #{last_update.event['event_id']} "
+                    f"{last_update.action.name} · 第 {last_update.frame_index} 帧", 12, C_DIM)
+
+
 def compose(frame, cw, ch, W, PANEL, t, fps, row, feat, prob, probs, thr,
-            labels, first_alert):
+            labels, first_alert, fall_onset, active_events, last_update):
     """左：视频 + 检测框；右：状态面板。"""
     canvas = np.full((ch, cw, 3), C_BG, np.uint8)
     canvas[:frame.shape[0], :W] = frame
@@ -209,7 +259,7 @@ def compose(frame, cw, ch, W, PANEL, t, fps, row, feat, prob, probs, thr,
     alert = prob >= thr
     soon = (not alert) and prob >= thr * 0.6
     col = C_ALERT if alert else (C_WARN if soon else C_OK)
-    txt = "报警 · FALL" if alert else ("疑似 · SUSPECT" if soon else "正常 · NORMAL")
+    txt = "GRU 报警" if alert else ("GRU 疑似" if soon else "GRU 正常")
     c.rect((P + 14, 12, cw - 14, 52), fill=col)
     c.text((P + 26, 32), txt, 19, (20, 20, 20), anchor="lm")
 
@@ -227,38 +277,39 @@ def compose(frame, cw, ch, W, PANEL, t, fps, row, feat, prob, probs, thr,
     gx, gy, gw, gh = P + 14, 162, cw - P - 28, 52
     c.rect((gx, gy, gx + gw, gy + gh), fill=(24, 24, 28))
     c.rect((gx, gy + gh - int(gh * thr), gx + gw, gy + gh - int(gh * thr) + 1), fill=C_GRID)
-    if labels:                       # 真值底色：橙=正在跌倒，红=躺地
-        for i in range(150):
-            idx = t - 149 + i
-            if idx in labels and labels[idx] >= 0:
-                xx = gx + int(gw * i / 150)
-                c.rect((xx, gy + gh - 4, xx + 1, gy + gh), fill=C_WARN if labels[idx] == 0 else C_ALERT)
     seg = probs[-150:]
-    if len(seg) > 1:
-        pts = [(gx + int(gw * i / 150), gy + gh - int(gh * min(p, 1.0)))
-               for i, p in enumerate(seg)]
-        for a, b in zip(pts, pts[1:]):
-            c.d.line([a, b], fill=(col[2], col[1], col[0]), width=2)
+    pts = [(gx + gw * i // 150, gy + gh - int(gh * min(p, 1.0)))
+           for i, p in enumerate(seg)]
+    if labels:  # 官方帧号从 1 开始，和概率点共用横坐标
+        first_label_frame = t - len(seg) + 2
+        for label_frame, (x, _) in enumerate(pts, start=first_label_frame):
+            phase = labels.get(label_frame, -1)
+            if phase >= 0:
+                c.rect((x, gy + gh - 4, x + 1, gy + gh),
+                       fill=C_WARN if phase == 0 else C_ALERT)
+    for a, b in zip(pts, pts[1:]):
+        c.d.line([a, b], fill=(col[2], col[1], col[0]), width=2)
+
+    draw_event_panel(c, P + 14, cw - 14, active_events, last_update)
 
     # ── 当前特征 ──
-    c.text((P + 14, 228), "当前帧特征（det.v2）", 12, C_DIM)
+    c.text((P + 14, 350), "当前帧特征（det.v2）", 12, C_DIM)
+    column_width = (PANEL - 28) // 2
     for i, (n, v) in enumerate(zip(gf.FEATSETS["det.v2"].names, feat)):
-        yy = 248 + i * 18
-        c.text((P + 14, yy), n, 12, C_DIM)
-        c.text((cw - 16, yy), f"{v:+.3f}", 12, C_TXT, anchor="ra")
+        column, index = divmod(i, 4)
+        x, y = P + 14 + column * column_width, 370 + 15 * index
+        c.text((x, y), n, 12, C_DIM)
+        c.text((x + column_width - 10, y), f"{v:+.3f}", 12, C_TXT, anchor="ra")
 
-    # ── 底部：帧/时间 + 报警状态（409 起，特征表到 248+7*18=374，不重叠）──
-    c.rect((P + 14, 392, cw - 14, 394), fill=C_GRID)
-    c.text((P + 14, 404), f"帧 {t}    {t / fps:.2f} s", 12, C_DIM)
+    # ── 底部：帧、时间与告警时刻 ──
+    c.rect((P + 14, 432, cw - 14, 433), fill=C_GRID)
+    c.text((P + 14, 438), f"帧 {t}    {t / fps:.2f} s", 12, C_DIM)
     if first_alert is not None:
-        c.text((P + 14, 424), f"首次报警：第 {first_alert} 帧"
-                              f"  ({first_alert / fps:.2f}s)", 13, C_ALERT)
+        c.text((P + 14, 456), f"首次报警  {first_alert} 帧 ({first_alert / fps:.2f}s)", 12, C_ALERT)
     else:
-        c.text((P + 14, 424), "尚未报警", 13, C_DIM)
-    if labels:
-        on = [f for f, l in sorted(labels.items()) if l == 0]
-        if on:
-            c.text((P + 14, 444), f"真值跌倒起点：第 {min(on) - 1} 帧", 12, C_WARN)
+        c.text((P + 14, 456), "尚未报警", 12, C_DIM)
+    if fall_onset is not None:
+        c.text((cw - 14, 456), f"真值跌倒起点  {fall_onset} 帧", 12, C_WARN, anchor="ra")
 
     return c.array()
 
@@ -274,7 +325,7 @@ def main() -> None:
     ap.add_argument("--no-video", action="store_true", help="只跑不写视频（快）")
     ap.add_argument("--batch", type=int, default=0, help="批量跑前 N 段跌倒视频，只出摘要")
     ap.add_argument("--data", type=Path, default=ROOT / "data" / "datasets" / "URFD_clean",
-                    help="数据集根目录（决定用哪个权重：权重文件名带数据集身份）")
+                    help="数据集根目录（决定批量视频和权重的来源）")
     args = ap.parse_args()
 
     # 权重路径依赖 DATA_DIR，所以必须先切数据集再 load_checkpoint。
@@ -292,7 +343,7 @@ def main() -> None:
     if args.batch:
         for i in range(1, args.batch + 1):
             seq = f"fall-{i:02d}"
-            v = ROOT / "data" / "datasets" / "URFD_clean" / "fall" / f"{seq}-cam0.mp4"
+            v = args.data / "fall" / f"{seq}-cam0.mp4"
             if v.exists():
                 jobs.append((v, seq, None))
     else:
@@ -315,6 +366,8 @@ def main() -> None:
 
     results = []
     for v, seq, out in jobs:
+        if seq is None and "-cam0" in v.stem:
+            seq = v.stem.split("-cam0", 1)[0]
         labels = official_labels(seq) if seq else None
         op = None
         if not args.no_video:
@@ -326,11 +379,7 @@ def main() -> None:
     print("摘要")
     print("=" * 66)
     for r in results:
-        labels = official_labels(r["video"].split("-cam0")[0]) if "-cam0" in r["video"] else {}
-        onset = None
-        if labels:
-            on = [f for f, l in sorted(labels.items()) if l == 0]
-            onset = (min(on) - 1) if on else None      # 标注从 1 开始 → 转 0 基
+        onset = r["fall_onset"]
         fa = r["first_alert"]
         lat = (fa - onset) if (fa is not None and onset is not None) else None
         line = f"  {r['video']:<22} {r['frames']:4d} 帧"
@@ -340,8 +389,15 @@ def main() -> None:
         if lat is not None:
             line += f"  延迟 {lat:3d} 帧 ({lat / r['fps']:.2f}s)"
         print(line)
+        events = r["events"]
+        highest = max(events, key=event_priority, default=None)
+        event_line = f"      事件层  {len(events)} 个事件"
+        if highest is not None:
+            event_line += (f" · 最高建议紧急度 {highest['suggested_urgency']}"
+                           f" · #{highest['event_id']} {highest['kind']}")
+        print(event_line)
         if r["out"]:
-            print(f"      → {Path(r['out']).relative_to(ROOT)}")
+            print(f"      → {gf.rel(Path(r['out']))}")
 
 
 if __name__ == "__main__":
