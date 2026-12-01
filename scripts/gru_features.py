@@ -288,7 +288,7 @@ def _cy_size(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return cy, size
 
 
-def causal_baseline(cy: np.ndarray, size: np.ndarray, has: np.ndarray):
+def causal_baseline(cy: np.ndarray, size: np.ndarray, has: np.ndarray, history: int = BASELINE_B):
     """因果基线的中位数序列。
 
     三个性质决定了特征是否有物理意义：
@@ -317,13 +317,13 @@ def causal_baseline(cy: np.ndarray, size: np.ndarray, has: np.ndarray):
             size_base[i] = float(np.median(hist_size))
         hist_cy.append(float(cy[i]))
         hist_size.append(float(size[i]))
-        hist_cy = hist_cy[-BASELINE_B:]
-        hist_size = hist_size[-BASELINE_B:]
+        hist_cy = hist_cy[-history:]
+        hist_size = hist_size[-history:]
         last_valid = i
     return cy_base, size_base
 
 
-def _v2_extra(t: np.ndarray, f: np.ndarray, off: int) -> None:
+def _v2_extra(t: np.ndarray, f: np.ndarray, off: int, history: int = BASELINE_B) -> None:
     """det.v2 的后 4 维：位置、尺度、以及相对因果基线的两个突变比。
 
     旧特征把框在哪、多大全丢了，而 URFD cam0 是低位视角 —— docs/08 §3 实测跌倒时
@@ -332,7 +332,7 @@ def _v2_extra(t: np.ndarray, f: np.ndarray, off: int) -> None:
     """
     has = t[:, C["has_event"]] > 0.5
     cy, size = _cy_size(t)
-    cy_base, size_base = causal_baseline(cy, size, has)
+    cy_base, size_base = causal_baseline(cy, size, has, history)
 
     cy0 = np.where(has, cy, 0.0)
     size0 = np.where(has, size, 0.0)
@@ -367,11 +367,11 @@ def build_det_v2a(t):
     return f
 
 
-def build_det_v2(t):
+def build_det_v2(t, history: int = BASELINE_B):
     """det.v1 + 位置 + 尺度 + 相对因果基线的中心下沉比 / 尺度突变比。"""
     f = np.zeros((len(t), 8), dtype=np.float32)
     _v1_common(t, f)
-    _v2_extra(t, f, off=4)
+    _v2_extra(t, f, off=4, history=history)
     return f
 
 
